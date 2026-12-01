@@ -7,73 +7,75 @@
 ## 1. 모델 구조와 학습 루프
 
 ```text
-[Forward]  입력 (B, 784) ──▶ Affine 1 ──▶ ReLU ──▶ Affine 2 ──▶ logits (B, 10) ──▶ SoftmaxWithLoss ──▶ loss
-[Backward] loss ──▶ SoftmaxWithLoss ──▶ Affine 2 ──▶ ReLU ──▶ Affine 1 ──▶ 경사 하강법 (update)
+[Forward]  입력 이미지 (784) ──▶ Affine 1 (128) ──▶ ReLU ──▶ Affine 2 (10) ──▶ 점수 (logits) ──▶ SoftmaxWithLoss ──▶ 손실 (loss)
+[Backward] 손실 (loss) ──▶ SoftmaxWithLoss ──▶ Affine 2 ──▶ ReLU ──▶ Affine 1 ──▶ 경사 하강법 (Update)
 ```
 
-- **학습 파라미터 (4개)**: `W1 (784×128)`, `b1 (128)`, `W2 (128×10)`, `b2 (10)`
+- **학습 파라미터 (4개)**: `W1`, `b1` (은닉층) / `W2`, `b2` (출력층)
 
-```python
-logits = model.forward(x_batch, train=True)   # 1. Forward  : logits 계산
-loss   = criterion.forward(logits, y_batch)   # 2. Loss     : Cross Entropy 손실 계산
-model.backward(criterion.backward())          # 3. Backward : 기울기(grads) 계산
-optimizer.update(model.params, model.grads)   # 4. Update   : 파라미터 갱신
+```text
+[학습 1스텝의 4단계]
+
+1. Forward  : 입력을 앞 층부터 통과시켜 숫자별 점수(logits) 계산
+2. Loss     : 점수를 확률로 바꾼 뒤 정답과의 오차(손실) 계산
+3. Backward : 순전파 역순으로 각 파라미터의 기울기 계산
+4. Update   : 경사 하강법으로 기울기 반대 방향으로 파라미터 수정
 ```
 
 ---
 
 ## 2. Forward — 순전파
 
-| 계층 | 연산 | 역전파용 저장 값 |
+| 계층 | 역할 | 역전파용 저장 값 |
 | :--- | :--- | :--- |
-| **Affine** | `x @ W + b` (선형 변환) | 입력 `self.x` |
-| **ReLU** | `x <= 0`을 `0`으로 차단 (비선형성) | `self.mask = (x <= 0)` (역전파 때 같은 자리 차단용 표시) |
+| **Affine** | 입력 × 가중치 + 편향 (선형 변환) | 입력값 `x` |
+| **ReLU** | `0` 이하의 값을 `0`으로 차단 (비선형성 부여) | `0` 이하였던 위치 표시 (`mask`) |
 
 - `ReLU`의 비선형성이 있어야 층을 쌓을수록 복잡한 패턴을 학습 가능
-- 최종 출력은 확률이 아닌 숫자별 원시 점수 **`logits (B, 10)`**
+- 최종 출력은 확률이 아닌 숫자별 원시 점수 **`logits`**
 
 ---
 
 ## 3. Loss — 손실 계산
 
-```python
-self.y_prob = softmax(logits)                                  # ① 점수를 확률로 변환
-self.y_true = y_true                                           # ② 역전파용 확률·정답 저장
-correct_probs = self.y_prob[np.arange(batch_size), y_true]
-loss = -np.mean(np.log(np.clip(correct_probs, 1e-7, 1.0)))     # ③ 정답 확률에 -log 후 배치 평균
+```text
+점수 (logits) ──▶ Softmax (확률 변환) ──▶ 정답 확률에 -log ──▶ 배치 평균 = 최종 손실 (loss)
 ```
 
-- 정답 확률이 `1`에 가까울수록 손실은 `0`에 가까워지고, 낮을수록 커짐
+- **정답 확률에 `-log`**: 정답 확률이 `1`에 가까우면 손실 `0`, 낮을수록 손실이 커짐
+- **배치 평균**: 배치 내 모든 이미지의 손실을 평균 내어 하나의 값으로 반환
+- **값 저장**: 다음 역전파에 사용할 **예측 확률**과 **정답**을 저장
 
 ---
 
 ## 4. Backward — 역전파
 
-| 계층 | 역전파 연산 | 설명 |
-| :--- | :--- | :--- |
-| **SoftmaxWithLoss** | `dx = (y_prob - y_true) / batch_size` | 정답 자리만 `1`을 빼고 배치 크기로 나눔 (정답 점수 ↑, 오답 점수 ↓) |
-| **Affine** | `dW`, `db`, `dx` 계산 | 순전파 수식 `y = x @ W + b`를 거꾸로 풀어 3가지 기울기 계산 |
-| **ReLU** | `dx[self.mask] = 0` | 순전파에서 `0` 이하였던 위치의 기울기 차단 |
+| 계층 | 역할 |
+| :--- | :--- |
+| **SoftmaxWithLoss** | 예측 확률에서 정답 자리만 `1`을 빼고 배치 크기로 나눔 *(정답 점수 ↑, 오답 점수 ↓ 방향)* |
+| **Affine** | 가중치 기울기(`dW`), 편향 기울기(`db`), 앞 층 전달 기울기(`dx`) 3가지 계산 |
+| **ReLU** | 순전파 때 저장한 `mask`로 `0` 이하였던 위치의 기울기를 `0`으로 차단 |
 
 ```text
 [Affine 역전파 한눈에 보기]
 
-y = x @ W + b
-    │   │   └─ 배치 전체에 똑같이 더해짐 ──▶ db = sum(dout, axis=0)
-    │   └───── 입력 x와 곱해짐           ──▶ dW = x.T @ dout
-    └───────── 가중치 W와 곱해짐 (앞 층) ──▶ dx = dout @ W.T
+y = x * W + b
+    │   │   └─ 배치 전체 기울기를 모두 더함 ──▶ 편향 기울기 (db)
+    │   └───── 저장한 입력값 × 기울기       ──▶ 가중치 기울기 (dW)
+    └───────── 가중치 × 기울기              ──▶ 앞 층으로 전달 (dx)
 ```
 
 ---
 
 ## 5. Update — 파라미터 갱신 (경사 하강법)
 
-```python
-for key in params:
-    params[key] -= self.lr * grads[key]   # 제자리(in-place) 갱신
+```text
+파라미터 -= 학습률 × 기울기   (제자리 갱신)
 ```
 
-- 레이어와 `model.params`가 **같은 배열을 공유**하므로 반드시 **`-=`** 로 제자리 갱신해야 학습이 반영됨
+- 기울기의 반대 방향으로 학습률만큼 파라미터를 수정
+- 레이어와 모델이 **같은 배열을 공유**하므로 반드시 **`-=`(제자리 갱신)** 로 수정해야 학습이 반영됨 *(새 배열 대입 시 예전 가중치를 그대로 참조)*
+- 학습 완료 후에는 출력된 **10개 점수 중 가장 큰 값**을 골라 숫자를 예측
 
 ---
 
