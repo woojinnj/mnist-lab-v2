@@ -1,19 +1,117 @@
-# 과제 - 신경망을 이용한 손글씨 숫자 인식 
+# NumPy 2층 신경망으로 구현한 손글씨 숫자 인식 (MNIST)
 
-딥러닝 프레임워크 없이 NumPy로 2층 신경망의 핵심 계산을 직접 구현하는 교육용 과제입니다.
+딥러닝 프레임워크 없이 **NumPy**만으로 2층 신경망의 핵심 학습 루프(`Forward -> Loss -> Backward -> Update`)를 직접 구현한 프로젝트입니다.
 
-목표는 MNIST 정확도 경쟁이 아닙니다. 다음 흐름을 코드, 수식, 배열 shape으로 설명하고 핵심 forward/backward 계산을 직접 작성하는 것이 목표입니다.
+---
+
+## Part 1. 전체 학습 흐름
+
+### 1. 신경망 구조와 데이터(Shape) 흐름
+
+미니배치 크기 `B = 128`, 은닉층 크기 `H = 128` 기준의 순전파·역전파 흐름입니다.
 
 ```text
-입력 -> Affine -> ReLU -> Affine -> logits -> Softmax + Cross Entropy
-     <-   dx   <-  dx  <-   dx   <- gradient
+[Forward]
+x_batch (128, 784)
+  ──▶ Affine 1 (W1, b1) ──▶ (128, 128)
+  ──▶ ReLU              ──▶ (128, 128)
+  ──▶ Affine 2 (W2, b2) ──▶ logits (128, 10)
+  ──▶ SoftmaxWithLoss   ──▶ loss (scalar)
 
-Forward -> Loss -> Backward -> Update
+[Backward]
+loss
+  ──▶ SoftmaxWithLoss   ──▶ dlogits (128, 10)
+  ──▶ Affine 2          ──▶ dW2 (128, 10), db2 (10,)  / dx (128, 128)
+  ──▶ ReLU              ──▶ dx (128, 128)
+  ──▶ Affine 1          ──▶ dW1 (784, 128), db1 (128,) / dx (128, 784)
+  ──▶ SGD Update        ──▶ W1, b1, W2, b2 동시 갱신
 ```
 
-세부 과제 안내는 함께 배포된 과제 문서 「과제 - 신경망을 이용한 손글씨 숫자 인식」을 먼저 읽으세요.
+### 2. 학습 파라미터 구성 (총 `101,770`개)
 
-## 빠른 시작
+모델이 학습하는 대상은 `Affine 1`, `Affine 2`의 가중치와 편향 **4개 배열**이며, 역전파에서 구하는 `dW1, db1, dW2, db2`도 이와 1:1로 같은 shape을 갖습니다.
+
+| 층 | 파라미터 | Shape | 원소 개수 | 역할 |
+| :--- | :---: | :---: | ---: | :--- |
+| **은닉층 (`Affine 1`)** | `W1` / `b1` | `(784, 128)` / `(128,)` | `100,352` / `128` | 784개 픽셀에서 128개 특징 추출 |
+| **출력층 (`Affine 2`)** | `W2` / `b2` | `(128, 10)` / `(10,)` | `1,280` / `10` | 128개 특징을 0~9 숫자 점수(`logits`)로 변환 |
+| **합계** | **4개 배열** | — | **`101,770`개** | 미니배치마다 기울기 계산 후 동시 수정 |
+
+### 3. 미니배치 1스텝의 4단계 (`src/training.py`)
+
+```python
+logits = model.forward(x_batch, train=True)   # 1. Forward  : 예측 점수(logits) 계산 + 중간값(x, mask) 저장
+loss   = criterion.forward(logits, y_batch)   # 2. Loss     : 확률 변환(Softmax) 및 오차(Cross Entropy) 계산
+model.backward(criterion.backward())          # 3. Backward : 오차(dout) 역전파로 dW1, db1, dW2, db2 계산
+optimizer.update(model.params, model.grads)   # 4. Update   : 4개 파라미터를 기울기 반대 방향으로 동시 갱신
+```
+
+| 모듈 | Forward (순전파) | Backward (역전파) | 핵심 포인트 |
+| :--- | :--- | :--- | :--- |
+| **`Affine`** (`src/layers.py`) | `x @ W + b` (`self.x` 저장) | `dW = x.T @ dout`, `db = sum(dout, axis=0)`, `dx = dout @ W.T` | `dout`은 앞 층의 `dW, db`를 구하기 위한 오차 전달 바통 |
+| **`ReLU`** (`src/activations.py`) | `x <= 0` 위치를 `mask`에 저장 후 `0` 처리 | 저장한 `mask` 위치의 gradient를 `0`으로 차단 | 비선형성 부여 + gradient 통과 스위치 역할 |
+| **`SoftmaxWithLoss`** (`src/losses.py`) | `logits -> 확률(y_prob) -> loss` | `(y_prob - y_true_onehot) / batch_size` | 역전파의 출발점 (`dlogits` 생성) |
+| **`SGD`** (`src/optimizers.py`) | — | `params[key] -= self.lr * grads[key]` | 레이어와 배열 객체를 공유하므로 **제자리(`-=`) 갱신** 필수 |
+
+---
+
+## Part 2. 핵심 개념 심화: `Softmax + Cross Entropy` 결합 미분
+
+### 1. 왜 두 층을 하나로 묶어서 미분하는가?
+
+- **따로 미분할 때**: Softmax 출력 $p_i = \dfrac{e^{z_i}}{\sum_j e^{z_j}}$는 분모 때문에 모든 입력 $z_k$와 얽혀 있어, 샘플마다 복잡한 $10 \times 10$ Jacobian 행렬을 계산해야 합니다.
+- **묶어서 미분할 때**: 정답 클래스가 $t$인 샘플 하나의 손실을 로그 성질로 풀어 편미분하면 중간 항이 깔끔하게 소거됩니다.
+
+$$L = -\ln p_t = -\ln \left(\frac{e^{z_t}}{\sum_j e^{z_j}}\right) = -z_t + \ln \left(\sum_j e^{z_j}\right)$$
+
+$$\frac{\partial L}{\partial z_k} = -\mathbb{1}[k = t] + \frac{e^{z_k}}{\sum_j e^{z_j}} = p_k - y_k$$
+
+미니배치 평균 $L_{\text{batch}} = \dfrac{1}{B}\sum_{n=1}^{B} L^{(n)}$까지 반영한 최종 역전파 식은 단 한 줄입니다:
+
+$$\text{dx} = \frac{\partial L_{\text{batch}}}{\partial z} = \frac{\text{예측 확률}(p) - \text{정답 one-hot}(y)}{B}$$
+
+### 2. Gradient `(p - y) / B`의 직관 (3클래스 예시)
+
+정답이 **클래스 1** (`y = [0, 1, 0]`)일 때, 모델의 예측 확률이 `p = [0.2, 0.7, 0.1]`이라면:
+
+| 클래스 | 예측 확률 `p` | 정답 `y` | `p - y` (Gradient 방향) | SGD 업데이트 (`z -= lr * grad`) 효과 |
+| :---: | :---: | :---: | :---: | :--- |
+| **0 (오답)** | `0.2` | `0` | **`+0.2`** (양수) | 점수(logit)를 **줄임** (더 틀린 오답을 더 강하게 감소) |
+| **1 (정답)** | `0.7` | `1` | **`-0.3`** (음수) | 점수(logit)를 **키움** (확률 `0.7 -> 1.0` 방향) |
+| **2 (오답)** | `0.1` | `0` | **`+0.1`** (양수) | 점수(logit)를 **줄임** |
+
+- **한 샘플의 gradient 합은 항상 `0`** (`+0.2 - 0.3 + 0.1 = 0`): $\sum p_k = 1$, $\sum y_k = 1$이기 때문입니다.
+- **배치 크기 `B`로 나누는 이유**: Forward에서 배치 평균(`np.mean`)을 구했으므로 Backward에서도 같은 스케일로 맞춰야 합니다.
+
+### 3. 실전 구현과 수치 안정성 (`src/losses.py`)
+
+```python
+# Forward
+shifted = logits - np.max(logits, axis=1, keepdims=True)         # ① Max-Shift (overflow 방지)
+exp_z = np.exp(shifted)
+self.y_prob = exp_z / np.sum(exp_z, axis=1, keepdims=True)
+self.y_true = y_true
+
+batch_size = logits.shape[0]
+correct_probs = self.y_prob[np.arange(batch_size), y_true]
+loss = -np.mean(np.log(np.clip(correct_probs, 1e-7, 1.0)))       # ② clip으로 log(0) 방지
+
+# Backward
+dx = self.y_prob.copy()                                          # ③ 원본 보존 + one-hot 없이 제자리 연산
+dx[np.arange(batch_size), self.y_true] -= 1
+dx = dx / batch_size
+```
+
+1. **Max-Shift (`logits - max`)**: 큰 logit에서 `np.exp()`가 `inf`/`NaN`으로 터지는 것을 막습니다. 분자·분모에서 $e^{-\max}$가 약분되므로 Softmax 결과는 수학적으로 100% 동일합니다.
+2. **`np.clip` vs `+ 1e-7`**: `log(p + 1e-7)`을 쓰면 정상 구간에서도 함수 자체를 변형시켜 미분 식($-\frac{1}{p}$)과 미세하게 어긋납니다. `np.clip`은 정상 구간 값을 그대로 유지해 수식과 정확히 일치합니다.
+3. **One-hot 없는 깔끔한 Backward**: `(B, 10)` one-hot 행렬을 따로 만들지 않고 `y_prob` 복사본의 정답 인덱스 위치에서만 `1`을 빼 메모리와 연산을 줄입니다.
+
+---
+
+<details>
+<summary>참고: 기존 과제 안내 (환경 설정 및 구현 범위)</summary>
+
+### 빠른 시작
 
 ```bash
 conda create -n mnist-nn python=3.12 -y
@@ -25,33 +123,7 @@ pytest tests/ -v
 python tools/selfcheck.py --day 1
 ```
 
-처음 전체 테스트가 실패하는 것은 정상입니다. 현재 Day의 TODO를 직접 구현하고 해당 테스트부터 통과시키세요.
-
-모든 명령은 프로젝트 루트(`README.md`가 있는 폴더)에서 실행합니다.
-
-### Mac
-
-1. [Miniconda](https://docs.conda.io/en/latest/miniconda.html)를 설치합니다. Apple Silicon은 `arm64`, Intel Mac은 `x86_64` 설치 파일을 선택합니다.
-2. 터미널을 새로 열고 위 "빠른 시작" 명령을 순서대로 실행합니다.
-
-### Windows
-
-1. [Miniconda](https://docs.conda.io/en/latest/miniconda.html) Windows 설치 파일을 설치합니다.
-2. 시작 메뉴에서 **Anaconda Prompt (miniconda3)** 를 열고 프로젝트 폴더로 이동합니다.
-   ```bat
-   cd C:\path\to\mnist-lab
-   ```
-3. 위 "빠른 시작" 명령을 순서대로 실행합니다. PowerShell에서 `conda activate`가 동작하지 않으면 `conda init powershell` 실행 후 터미널을 다시 엽니다.
-
-### Colab
-
-`mnist_lab.ipynb`를 Colab에서 열고 맨 위 환경설정 셀을 실행하면 저장소 URL과 GitHub token을 묻습니다. 저장소 URL은 `https://github.com/USERNAME/mnist-lab`처럼 입력하고, 공개 저장소라면 token 입력란에서 Enter를 누릅니다.
-
-### 데이터
-
-`python download_mnist.py`가 MNIST를 `data/mnist.npz`에 저장합니다. 노트북이나 `load_mnist()`를 처음 실행할 때도 파일이 없으면 자동으로 내려받습니다. `data/mnist.npz`는 `.gitignore`에 포함되어 있으므로 commit하지 않습니다.
-
-## 직접 구현하는 범위
+### 직접 구현 범위
 
 | Day | 파일 | 구현 대상 |
 | ---: | --- | --- |
@@ -64,36 +136,4 @@ python tools/selfcheck.py --day 1
 | 3 | `src/optimizers.py` | `SGD.update` |
 | 3 | `src/training.py` | `train()`의 Forward, Loss, Backward, Update 연결 |
 
-`TwoLayerNet`, 데이터 처리, 미니배치, Adam, BatchNorm, Dropout, gradient check, 평가와 그래프 코드는 제공됩니다. 제공 코드를 다시 작성할 필요는 없지만 핵심 함수가 어디서 호출되는지는 읽어야 합니다.
-
-## 3일 진행
-
-| Day | 주제 | 주요 검증 |
-| ---: | --- | --- |
-| 1 | Forward, logits, loss | 작은 배열 값, shape, 초기 loss |
-| 2 | Backward와 chain rule | backward 실제 값, gradient check |
-| 3 | SGD와 end-to-end 학습 | Synthetic Smoke, 전체 테스트, MNIST baseline 1회 |
-
-- 정확도 임계값과 learning-rate·optimizer·hidden-size 비교는 필수가 아닙니다.
-- 테스트를 빨리 통과했다면 추가 실험보다 수식, shape, 중간값, gradient 흐름을 먼저 설명하세요.
-- 실제 MNIST에서는 고정 baseline을 한 번 실행해 loss 감소와 관찰 정확도만 기록합니다.
-
-## AI 활용
-
-AI는 수식과 shape 설명, NumPy API 확인, 자신이 작성한 코드의 오류 메시지 해석에 사용할 수 있습니다. TODO 함수 전체 구현이나 테스트 정답 코드를 생성해 붙여 넣는 용도로 사용하지 않습니다. 받은 설명은 작은 배열, 단위 테스트, gradient check 중 하나로 직접 검증하고 `LEARNING_LOG.md`와 `REPORT.md`에 기록합니다.
-
-## 완료 기준
-
-```bash
-python tools/selfcheck.py --all
-```
-
-다음을 모두 완료하면 과제를 마친 것입니다.
-
-- 전체 테스트와 gradient check 통과
-- Synthetic Smoke에서 loss 감소와 parameter 변화 확인
-- MNIST baseline 1회 실행과 loss 변화 기록
-- `REPORT.md`와 AI·참고 기록 작성
-- 핵심 계산을 코드 없이 수식과 shape으로 설명
-
-높은 정확도나 여러 설정 실험은 완료 기준이 아닙니다.
+</details>
