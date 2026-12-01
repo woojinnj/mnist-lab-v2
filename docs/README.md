@@ -45,15 +45,35 @@ W1, b1            W2, b2
 
 앞뒤 계층과 떼어 놓았기 때문에, 다른 계층의 고장이 섞이지 않습니다.
 
-```python
-# 정답: 직접 흔들어서 잰 기울기
-numeric = numeric_gradient(objective, layer_input)
+### 코드가 하는 일 (`tools/layer_gradcheck.py`)
 
-# 검사 대상: 이 계층의 역전파만 실행
+```text
+계층 하나 선택 → ① 직접 흔들어 정답 만들기 → ② 그 계층의 역전파 실행 → ③ 둘을 비교 → 틀린 개수 출력
+```
+
+```python
+# ① 정답 만들기: 모든 원소를 하나씩 조금 올리고/내려서 오차 변화를 잰다
+for index in np.ndindex(array.shape):
+    array[index] = original + EPS;  plus  = objective()
+    array[index] = original - EPS;  minus = objective()
+    array[index] = original                              # 원래 값으로 복구
+    gradient[index] = (plus - minus) / (2 * EPS)
+
+# ② 검사 대상: 이 계층의 역전파만 실행 (앞뒤 계층은 쓰지 않는다)
 analytic = layer.backward(weights)
 
+# ③ 비교: 정답과 다른 원소의 개수
 wrong = count_wrong(numeric, analytic)
 ```
+
+| 코드 | 의미 |
+| --- | --- |
+| `numeric_gradient` | 직접 흔들어 본 값 = **정답** |
+| `layer.backward(...)` | 우리가 구현한 역전파 = **검사 대상** |
+| `count_wrong` | 정답과 다른 원소 개수. **0이면 그 계층은 정상** |
+| `break_relu`, `break_affine`, `break_softmax` | 역전파 한 곳만 일부러 고장 내는 코드. 원래 소스는 그대로 |
+
+**출력 읽는 법**: `계층 {'ReLU.dx': 2142}` → ReLU가 앞으로 넘겨주는 값 2,142개가 틀렸다는 뜻이고, 다른 계층은 정상입니다.
 
 ## 5. 결과: 같은 모델, 같은 데이터
 
