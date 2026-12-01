@@ -1,63 +1,74 @@
 # NumPy 2층 신경망 손글씨 숫자 인식 (MNIST)
 
-딥러닝 프레임워크 없이 **NumPy**만으로 `Forward -> Loss -> Backward -> Update` 학습 루프를 직접 구현한 프로젝트입니다.
+> 발표 순서: **1. 전체적인 흐름 → 2. 어려웠던 개념 → 3. 회고**
+
+딥러닝 프레임워크 없이 **NumPy**만으로 신경망이 스스로 문제를 풀고, 채점하고, 고치는 전 과정을 직접 구현한 프로젝트입니다.
 
 ---
 
-## Part 1. 전체 학습 흐름 (`1분 30초`)
+## Part 1. 전체적인 흐름 (`1분 30초`)
 
-### 1. 구조와 파라미터 (총 `101,770`개)
+### 1. 한눈에 보는 구조
 
 ```text
-[Forward]  x(128,784) ──▶ Affine1(W1,b1) ──▶ ReLU ──▶ Affine2(W2,b2) ──▶ logits(128,10) ──▶ SoftmaxWithLoss ──▶ loss
-[Backward] loss ──▶ dlogits ──▶ Affine2(dW2,db2) ──▶ ReLU(mask) ──▶ Affine1(dW1,db1) ──▶ SGD(4개 동시 갱신)
+[순전파: 문제 풀기]
+손글씨 이미지 ──▶ Affine 1 (특징 추출) ──▶ ReLU (필터링) ──▶ Affine 2 (0~9 점수) ──▶ SoftmaxWithLoss (채점)
+
+[역전파: 오답노트 적기]
+채점 오차 ──▶ Affine 2 (dW2, db2) ──▶ ReLU (막힌 곳 차단) ──▶ Affine 1 (dW1, db1) ──▶ SGD (4개 동시 수정)
 ```
 
-- **은닉층 (`Affine 1`)**: `W1 (784, 128)`, `b1 (128,)` — 픽셀에서 128개 특징 추출
-- **출력층 (`Affine 2`)**: `W2 (128, 10)`, `b2 (10,)` — 0~9 숫자 점수(`logits`) 계산
+- **학습하는 값 (총 4개 덩어리, 약 10만 개 숫자)**
+  - **은닉층 (`Affine 1`)**: `W1 (784×128)`, `b1 (128)` — 이미지에서 손글씨 특징을 뽑아냄
+  - **출력층 (`Affine 2`)**: `W2 (128×10)`, `b2 (10)` — 특징을 보고 0~9 숫자의 점수를 매김
 
-### 2. 미니배치 1스텝 4단계 (`src/training.py`)
+### 2. 학습 1스텝의 4단계 (`src/training.py`)
 
 ```python
-logits = model.forward(x_batch, train=True)   # 1. Forward  : 예측 점수 계산 + x, mask 저장
-loss   = criterion.forward(logits, y_batch)   # 2. Loss     : 확률 변환(Softmax) + 오차(Cross Entropy)
-model.backward(criterion.backward())          # 3. Backward : 오차(dout) 역전파로 dW1, db1, dW2, db2 계산
-optimizer.update(model.params, model.grads)   # 4. Update   : params[key] -= lr * grads[key] (제자리 갱신)
+logits = model.forward(x_batch, train=True)   # 1. Forward  : 현재 실력으로 예측 (나중에 쓸 x, mask 메모)
+loss   = criterion.forward(logits, y_batch)   # 2. Loss     : 확률로 바꿔 정답과 채점
+model.backward(criterion.backward())          # 3. Backward : 오차를 거꾸로 넘겨 4개 수정 방향(기울기) 계산
+optimizer.update(model.params, model.grads)   # 4. Update   : 4개 파라미터를 제자리(-=)에서 한꺼번에 수정
 ```
 
-- **`ReLU`**: 비선형성 부여 + forward의 `x <= 0` 위치를 `mask`로 기억해 backward에서 차단
-- **`SGD`**: 레이어와 배열 객체를 공유하므로 반드시 **`-=`(in-place)** 로 갱신
+- **`ReLU`**: 단순 직선 계산만 겹치지 않게 비선형성을 주고, 0 이하였던 위치는 역전파 때도 차단
+- **`SGD`**: 레이어와 같은 배열을 공유하므로 반드시 **`-=`(제자리 수정)** 로 갱신
 
 ---
 
-## Part 2. `Softmax + Cross Entropy` 결합 미분 (`1분 30초`)
+## Part 2. 어려웠던 개념: `Softmax + Cross Entropy` 결합 미분 (`1분 30초`)
 
-### 1. 왜 하나로 묶어서 미분하는가?
+### 1. 왜 둘을 하나로 묶었을까?
 
-- **따로 미분**: Softmax 분모 $\sum e^{z_j}$ 때문에 모든 클래스가 얽혀 복잡한 $10 \times 10$ Jacobian 행렬 필요
-- **묶어서 미분**: 로그 성질로 풀어 편미분하면 항이 소거되어 한 줄로 단순화
+- **Softmax**: 모델의 원시 점수를 합이 1인 **확률**로 변환
+- **Cross Entropy**: 정답 확률이 낮을수록 큰 **벌점(손실)** 부여
 
-$$L = -\ln p_t = -z_t + \ln\left(\sum_j e^{z_j}\right) \quad \Longrightarrow \quad \text{dx} = \frac{\text{예측 확률}(p) - \text{정답 one-hot}(y)}{B}$$
+| 방식 | 미분 과정 |
+| :--- | :--- |
+| **따로 미분할 때** | Softmax 확률들이 서로 얽혀 있어 모든 조합을 따지는 복잡한 행렬 계산 필요 |
+| **묶어서 미분할 때** | 복잡한 항이 서로 상쇄되어 **단 한 줄**로 단순화 |
 
-### 2. 직관 (3클래스 예시)
+$$\text{오차 기울기} = \frac{\text{예측 확률}(p) - \text{정답}(y)}{\text{배치 크기}(B)}$$
 
-- 정답 **1번** (`y = [0, 1, 0]`), 예측 `p = [0.2, 0.7, 0.1]` $\;\longrightarrow\;$ **`p - y = [+0.2, -0.3, +0.1]`**
-  - **정답(`-0.3`)**: 음수 → 점수(logit) **키움**
-  - **오답(`+0.2, +0.1`)**: 양수 → 점수(logit) **줄임** (더 크게 틀린 오답을 더 세게 감소)
-  - 한 샘플의 gradient 합은 항상 **`0`**, 배치 평균이라 **`/ B`** 적용
+### 2. 직관으로 이해하기 (3개 숫자 예시)
 
-### 3. 수치 안정성 구현 (`src/losses.py`)
+정답이 **1번** (`[0, 1, 0]`)인데 모델이 `[0.2, 0.7, 0.1]`로 예측했다면:
+
+- **`예측 - 정답 = [+0.2, -0.3, +0.1]`**
+  - **정답 1번 (`-0.3`)**: 음수 → 다음엔 점수를 **더 키워라!**
+  - **오답 0번 (`+0.2`), 2번 (`+0.1`)**: 양수 → 점수를 **줄여라!** (더 크게 착각한 0번을 더 세게 감소)
+  - 한 샘플의 기울기 합은 항상 **`0`**
+
+### 3. 실제 코드에서 챙긴 안전장치 2가지 (`src/losses.py`)
 
 ```python
-# Forward
-shifted = logits - np.max(logits, axis=1, keepdims=True)     # ① Max-Shift: exp overflow 방지
-exp_z = np.exp(shifted)
-self.y_prob = exp_z / np.sum(exp_z, axis=1, keepdims=True)
-loss = -np.mean(np.log(np.clip(correct_probs, 1e-7, 1.0)))   # ② clip: log(0) 방지 + 미분식 유지
+shifted = logits - np.max(logits, axis=1, keepdims=True)     # ① 최댓값 빼기: exp가 무한대로 터지는 것 방지
+...
+loss = -np.mean(np.log(np.clip(correct_probs, 1e-7, 1.0)))   # ② clip: log(0) 오류 방지 + 원래 식 유지
 
 # Backward
 dx = self.y_prob.copy()
-dx[np.arange(batch_size), self.y_true] -= 1                  # ③ one-hot 생성 없이 정답 위치만 -1
+dx[np.arange(batch_size), self.y_true] -= 1                  # ③ 정답 위치만 1 빼기 (메모리 절약)
 dx = dx / batch_size
 ```
 
