@@ -6,7 +6,7 @@
 
 ---
 
-## Part 1. 전체적인 흐름 (`1분 30초`)
+## Part 1. 전체적인 흐름
 
 ### 1. 한눈에 보는 구조
 
@@ -36,7 +36,7 @@ optimizer.update(model.params, model.grads)   # 4. Update   : 4개 파라미터�
 
 ---
 
-## Part 2. 어려웠던 개념: `Softmax + Cross Entropy` 결합 미분 (`1분 30초`)
+## Part 2. 어려웠던 개념: `Softmax + Cross Entropy` 결합 미분
 
 ### 1. 왜 둘을 하나로 묶었을까?
 
