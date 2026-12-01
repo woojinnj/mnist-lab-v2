@@ -43,35 +43,48 @@ W1, b1            W2, b2
 | 검사 개수 | 파라미터마다 8곳 | **전부 (135,370개)** |
 | 알 수 있는 것 | 통과 / 실패 | **고장 난 계산의 위치** |
 
-앞뒤 계층과 떼어 놓았기 때문에, 다른 계층의 고장이 섞이지 않습니다.
+코드(`tools/layer_gradcheck.py`)는 **위에서 아래로 이 5단계**로 흐릅니다.
 
-### 코드가 하는 일 (`tools/layer_gradcheck.py`)
+### 단계 1. 역전파 한 곳을 일부러 고장 낸다
 
-```text
-계층 하나 선택 → ① 직접 흔들어 정답 만들기 → ② 그 계층의 역전파 실행 → ③ 둘을 비교 → 틀린 개수 출력
-```
+실험용입니다. 원래 소스는 그대로 두고, 실행 중인 모델의 역전파 하나만 바꿉니다.
 
 ```python
-# ① 정답 만들기: 모든 원소를 하나씩 조금 올리고/내려서 오차 변화를 잰다
-for index in np.ndindex(array.shape):
-    array[index] = original + EPS;  plus  = objective()
-    array[index] = original - EPS;  minus = objective()
-    array[index] = original                              # 원래 값으로 복구
-    gradient[index] = (plus - minus) / (2 * EPS)
-
-# ② 검사 대상: 이 계층의 역전파만 실행 (앞뒤 계층은 쓰지 않는다)
-analytic = layer.backward(weights)
-
-# ③ 비교: 정답과 다른 원소의 개수
-wrong = count_wrong(numeric, analytic)
+relu.backward = lambda dout: dout     # 예: ReLU의 마스크 처리를 뺀다
 ```
 
-| 코드 | 의미 |
-| --- | --- |
-| `numeric_gradient` | 직접 흔들어 본 값 = **정답** |
-| `layer.backward(...)` | 우리가 구현한 역전파 = **검사 대상** |
-| `count_wrong` | 정답과 다른 원소 개수. **0이면 그 계층은 정상** |
-| `break_relu`, `break_affine`, `break_softmax` | 역전파 한 곳만 일부러 고장 내는 코드. 원래 소스는 그대로 |
+### 단계 2. 계층 하나만 떼어 낸다
+
+앞뒤 계층과 분리해서, 다른 계층의 고장이 섞이지 않게 합니다.
+
+```python
+for name, layer in {"Affine1": ..., "ReLU": ..., "Affine2": ...}.items():
+```
+
+### 단계 3. 직접 흔들어서 "정답"을 만든다
+
+그 계층의 모든 값을 하나씩 조금 올리고 내려서, 결과가 얼마나 변하는지 잽니다.
+
+```python
+array[index] = original + EPS;  plus  = objective()   # 조금 올리고 측정
+array[index] = original - EPS;  minus = objective()   # 조금 내리고 측정
+array[index] = original                               # 원래 값으로 복구
+numeric[index] = (plus - minus) / (2 * EPS)           # 변화율 = 정답
+```
+
+### 단계 4. 그 계층의 역전파만 실행한다
+
+우리가 구현한 역전파, 즉 **검사 대상**입니다.
+
+```python
+analytic = layer.backward(weights)
+```
+
+### 단계 5. 정답과 비교해서 틀린 개수를 센다
+
+```python
+wrong = count_wrong(numeric, analytic)     # 0이면 그 계층은 정상
+```
 
 **출력 읽는 법**: `계층 {'ReLU.dx': 2142}` → ReLU가 앞으로 넘겨주는 값 2,142개가 틀렸다는 뜻이고, 다른 계층은 정상입니다.
 
